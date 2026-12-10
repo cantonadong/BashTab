@@ -9,6 +9,7 @@ use std::{
 use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::Gdi::*,
     System::{
         Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
         Diagnostics::Debug::MessageBeep,
@@ -16,14 +17,17 @@ use windows_sys::Win32::{
         Ole::{OleInitialize, OleUninitialize},
     },
     UI::{
-        Controls::{EM_SETLIMITTEXT, EM_SETSEL},
-        Input::KeyboardAndMouse::SetFocus,
+        Controls::{DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODT_BUTTON},
+        HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+        Input::KeyboardAndMouse::{GetFocus, SetFocus},
         Shell::*,
         WindowsAndMessaging::*,
     },
 };
 
-use crate::ui::{control, wide};
+use crate::ui::{
+    control, draw_button, font, pill, scale, wide, BORDER, CHROME, FOCUS, INK, SURFACE,
+};
 
 pub unsafe fn directory(owner: HWND) -> Option<PathBuf> {
     if OleInitialize(null()) < 0 {
@@ -128,7 +132,12 @@ pub unsafe fn rename(owner: HWND, original: &str, title: &str) -> Option<String>
         title: u16,
     }
     let template = Template {
-        style: WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32 | DS_CENTER as u32,
+        style: WS_POPUP
+            | WS_CAPTION
+            | WS_SYSMENU
+            | WS_CLIPCHILDREN
+            | DS_MODALFRAME as u32
+            | DS_CENTER as u32,
         ex_style: 0,
         items: 0,
         x: 0,
@@ -142,6 +151,8 @@ pub unsafe fn rename(owner: HWND, original: &str, title: &str) -> Option<String>
     let mut data = Rename {
         title,
         text: original.to_owned(),
+        chrome: CreateSolidBrush(CHROME),
+        surface: CreateSolidBrush(SURFACE),
     };
     let result = DialogBoxIndirectParamW(
         GetModuleHandleW(null()),
@@ -150,12 +161,67 @@ pub unsafe fn rename(owner: HWND, original: &str, title: &str) -> Option<String>
         Some(rename_proc),
         (&mut data as *mut Rename) as LPARAM,
     );
+    DeleteObject(data.chrome);
+    DeleteObject(data.surface);
     (result == IDOK as isize).then_some(data.text)
 }
 
 struct Rename<'a> {
     title: &'a str,
     text: String,
+    chrome: HBRUSH,
+    surface: HBRUSH,
+}
+
+// Layout in 96-DPI pixels, matching the main window's 24px controls.
+const DIALOG_WIDTH: i32 = 320;
+const DIALOG_HEIGHT: i32 = 88;
+const MARGIN: i32 = 12;
+const FIELD_HEIGHT: i32 = 28;
+const BUTTON_WIDTH: i32 = 64;
+const BUTTON_HEIGHT: i32 = 24;
+const BUTTON_GAP: i32 = 8;
+
+fn field_rect() -> RECT {
+    RECT {
+        left: scale(MARGIN),
+        top: scale(MARGIN),
+        right: scale(DIALOG_WIDTH - MARGIN),
+        bottom: scale(MARGIN + FIELD_HEIGHT),
+    }
+}
+
+unsafe fn place_dialog(dialog: HWND, owner: HWND) {
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: scale(DIALOG_WIDTH),
+        bottom: scale(DIALOG_HEIGHT),
+    };
+    AdjustWindowRectExForDpi(
+        &mut frame,
+        GetWindowLongW(dialog, GWL_STYLE) as u32,
+        0,
+        GetWindowLongW(dialog, GWL_EXSTYLE) as u32,
+        GetDpiForWindow(dialog).max(96),
+    );
+    let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+    let mut anchor = RECT::default();
+    GetWindowRect(dialog, &mut anchor);
+    let (mut x, mut y) = (anchor.left, anchor.top);
+    if !owner.is_null() && GetWindowRect(owner, &mut anchor) != 0 {
+        x = (anchor.left + anchor.right - width) / 2;
+        y = (anchor.top + anchor.bottom - height) / 2;
+    }
+    SetWindowPos(
+        dialog,
+        null_mut(),
+        x,
+        y,
+        width,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 unsafe extern "system" fn rename_proc(
@@ -170,65 +236,103 @@ unsafe extern "system" fn rename_proc(
             let data = &*(lparam as *const Rename);
             SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
             SetWindowTextW(dialog, wide(data.title).as_ptr());
+            place_dialog(dialog, GetWindow(dialog, GW_OWNER));
             let edit = control(
                 dialog,
                 "Edit",
                 &data.text,
-                WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                WS_TABSTOP | ES_AUTOHSCROLL as u32,
                 EDIT as usize,
             );
-            SendMessageW(edit, EM_SETLIMITTEXT, 256, 0);
-            SendMessageW(edit, EM_SETSEL, 0, -1);
             let ok = control(
                 dialog,
                 "Button",
                 "确定",
-                WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+                WS_TABSTOP | BS_OWNERDRAW as u32,
                 IDOK as usize,
             );
-            let cancel = control(dialog, "Button", "取消", WS_TABSTOP, IDCANCEL as usize);
-            for (hwnd, mut bounds) in [
-                (
-                    edit,
-                    RECT {
-                        left: 8,
-                        top: 8,
-                        right: 216,
-                        bottom: 24,
-                    },
-                ),
-                (
-                    ok,
-                    RECT {
-                        left: 112,
-                        top: 33,
-                        right: 161,
-                        bottom: 50,
-                    },
-                ),
-                (
-                    cancel,
-                    RECT {
-                        left: 167,
-                        top: 33,
-                        right: 216,
-                        bottom: 50,
-                    },
-                ),
-            ] {
-                MapDialogRect(dialog, &mut bounds);
-                MoveWindow(
-                    hwnd,
-                    bounds.left,
-                    bounds.top,
-                    bounds.right - bounds.left,
-                    bounds.bottom - bounds.top,
-                    1,
-                );
+            let cancel = control(
+                dialog,
+                "Button",
+                "取消",
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                IDCANCEL as usize,
+            );
+            for hwnd in [edit, ok, cancel] {
+                SendMessageW(hwnd, WM_SETFONT, font() as WPARAM, 0);
             }
+            // Borderless edit, vertically centred inside the painted rounded field.
+            let field = field_rect();
+            let dc = GetDC(edit);
+            let old_font = SelectObject(dc, font());
+            let mut metrics = TEXTMETRICW::default();
+            GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, old_font);
+            ReleaseDC(edit, dc);
+            let text_height = metrics.tmHeight;
+            MoveWindow(
+                edit,
+                field.left + scale(8),
+                (field.top + field.bottom - text_height) / 2,
+                field.right - field.left - scale(16),
+                text_height,
+                0,
+            );
+            SendMessageW(edit, EM_SETLIMITTEXT, 256, 0);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            let top = scale(DIALOG_HEIGHT - MARGIN - BUTTON_HEIGHT);
+            let right = scale(DIALOG_WIDTH - MARGIN);
+            let (width, height) = (scale(BUTTON_WIDTH), scale(BUTTON_HEIGHT));
+            MoveWindow(cancel, right - width, top, width, height, 0);
+            MoveWindow(
+                ok,
+                right - width * 2 - scale(BUTTON_GAP),
+                top,
+                width,
+                height,
+                0,
+            );
             SendMessageW(dialog, DM_SETDEFID, IDOK as usize, 0);
             SetFocus(edit);
             0
+        }
+        WM_CTLCOLORDLG => {
+            let data = &*(GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const Rename);
+            data.chrome as isize
+        }
+        WM_CTLCOLOREDIT => {
+            let data = &*(GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const Rename);
+            SetTextColor(wparam as HDC, INK);
+            SetBkColor(wparam as HDC, SURFACE);
+            data.surface as isize
+        }
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(dialog, &mut paint);
+            let focused = GetFocus() == GetDlgItem(dialog, EDIT);
+            pill(
+                dc,
+                &field_rect(),
+                SURFACE,
+                if focused { FOCUS } else { BORDER },
+            );
+            EndPaint(dialog, &paint);
+            1
+        }
+        WM_DRAWITEM => {
+            let item = &*(lparam as *const DRAWITEMSTRUCT);
+            if item.CtlType == ODT_BUTTON {
+                draw_button(item);
+                return 1;
+            }
+            0
+        }
+        WM_COMMAND
+            if wparam as u16 as i32 == EDIT
+                && matches!((wparam >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) =>
+        {
+            InvalidateRect(dialog, &field_rect(), 1);
+            1
         }
         WM_COMMAND if wparam as u16 as i32 == IDOK => {
             let mut text = [0; 257];

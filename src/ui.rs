@@ -29,16 +29,16 @@ const SAVE: usize = 102;
 const FAVORITES: usize = 103;
 const TAB_HEIGHT: i32 = 24;
 const MIN_TAB_WIDTH: i32 = 112;
-const CHROME: COLORREF = 0x00f8f5f3;
-const SURFACE: COLORREF = 0x00ffffff;
+pub(crate) const CHROME: COLORREF = 0x00f8f5f3;
+pub(crate) const SURFACE: COLORREF = 0x00ffffff;
 const PANEL: COLORREF = 0x00f6f1ed;
-const BORDER: COLORREF = 0x00d4c8bf;
-const INK: COLORREF = 0x00473424;
+pub(crate) const BORDER: COLORREF = 0x00d4c8bf;
+pub(crate) const INK: COLORREF = 0x00473424;
 const MUTED: COLORREF = 0x00776253;
 const HEADING: COLORREF = 0x00633c20;
 const SELECTED: COLORREF = 0x00f5e7dc;
 const SELECTED_BORDER: COLORREF = 0x00ca9c77;
-const FOCUS: COLORREF = 0x00b5723c;
+pub(crate) const FOCUS: COLORREF = 0x00b5723c;
 const CLOSE_HOT: COLORREF = 0x002828c6;
 
 const WINDOW_CHANGED: u32 = WM_APP + 1;
@@ -416,14 +416,7 @@ impl App {
         style_tab_scroller(self.tabs);
         InvalidateRect(self.new_button, null(), 1);
         MoveWindow(self.save_button, 0, 0, button_width, tab_height, 1);
-        MoveWindow(
-            self.folder_button,
-            folder_x,
-            0,
-            button_width,
-            tab_height,
-            1,
-        );
+        MoveWindow(self.folder_button, folder_x, 0, button_width, tab_height, 1);
         let body_height = (height - tab_height).max(1);
         let body_width = width.max(1);
         MoveWindow(self.body, 0, tab_height, body_width, body_height, 1);
@@ -690,9 +683,7 @@ impl App {
             return;
         };
         if let Some(terminal) = &entry.terminal {
-            if terminal.alive() {
-                PostMessageW(terminal.window, WM_CLOSE, 0, 0);
-            }
+            terminal.close();
         } else {
             self.remove(index);
             EnableWindow(self.save_button, self.active.is_some().into());
@@ -823,10 +814,7 @@ impl App {
             return;
         };
         let mut entries = self.favorites.clone();
-        if entries
-            .iter()
-            .any(|item| item.directory == directory)
-        {
+        if entries.iter().any(|item| item.directory == directory) {
             if !toggle {
                 self.focus_tab();
                 return;
@@ -848,30 +836,15 @@ impl App {
         }
     }
 
-    unsafe fn rename_favorite(&mut self, index: usize) {
-        if let Some(item) = self.favorites.get(index) {
-            if let Some(name) = dialogs::rename(self.host, &item.name, "重命名收藏") {
-                let mut entries = self.favorites.clone();
-                entries[index].name = name;
-                self.store_favorites(entries);
-            }
-        }
-    }
-
     unsafe fn favorites_menu(&mut self) {
         let menu = CreatePopupMenu();
-        let count = self.favorites.len();
-        if count == 0 {
+        if self.favorites.is_empty() {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide("暂无收藏").as_ptr());
         } else {
-            let rename = CreatePopupMenu();
             for (index, item) in self.favorites.iter().enumerate() {
                 let label = wide(&menu_text(&item.name));
                 AppendMenuW(menu, MF_STRING, index + 1, label.as_ptr());
-                AppendMenuW(rename, MF_STRING, count + index + 1, label.as_ptr());
             }
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_POPUP, rename as usize, wide("重命名收藏").as_ptr());
         }
         let mut rect = RECT::default();
         GetWindowRect(self.folder_button, &mut rect);
@@ -884,9 +857,7 @@ impl App {
             },
         );
         DestroyMenu(menu);
-        if command > count {
-            self.rename_favorite(command - count - 1);
-        } else if command > 0 {
+        if command > 0 {
             self.open_favorite(command - 1);
         }
     }
@@ -933,7 +904,7 @@ pub unsafe fn control(parent: HWND, class: &str, text: &str, style: u32, id: usi
     hwnd
 }
 
-fn scale(value: i32) -> i32 {
+pub(crate) fn scale(value: i32) -> i32 {
     (value * DPI.get() as i32 + 48) / 96
 }
 
@@ -972,7 +943,7 @@ unsafe fn size_tabs(tabs: HWND) {
     SendMessageW(tabs, TCM_SETMINTABWIDTH, 0, scale(MIN_TAB_WIDTH) as LPARAM);
 }
 
-unsafe fn font() -> HFONT {
+pub(crate) unsafe fn font() -> HFONT {
     let font = UI_FONT.get();
     if font.is_null() {
         GetStockObject(DEFAULT_GUI_FONT)
@@ -981,12 +952,12 @@ unsafe fn font() -> HFONT {
     }
 }
 
-unsafe fn fill(dc: HDC, bounds: &RECT, color: COLORREF) {
+pub(crate) unsafe fn fill(dc: HDC, bounds: &RECT, color: COLORREF) {
     SetDCBrushColor(dc, color);
     FillRect(dc, bounds, GetStockObject(DC_BRUSH));
 }
 
-unsafe fn pill(dc: HDC, bounds: &RECT, color: COLORREF, outline: COLORREF) {
+pub(crate) unsafe fn pill(dc: HDC, bounds: &RECT, color: COLORREF, outline: COLORREF) {
     let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
     let old_pen = SelectObject(dc, GetStockObject(DC_PEN));
     SetDCBrushColor(dc, color);
@@ -1018,7 +989,7 @@ unsafe fn draw_label(dc: HDC, label: &[u16], bounds: &mut RECT, color: COLORREF,
     SelectObject(dc, old_font);
 }
 
-unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
+pub(crate) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     let dc = item.hDC;
     let mut bounds = RECT::default();
     GetClientRect(item.hwndItem, &mut bounds);
@@ -1061,7 +1032,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
             x: x + scale(dx),
             y: y + scale(dy),
         });
-        let brush = SelectObject(dc, GetStockObject(if saved { DC_BRUSH } else { NULL_BRUSH }));
+        let brush = SelectObject(
+            dc,
+            GetStockObject(if saved { DC_BRUSH } else { NULL_BRUSH }),
+        );
         let pen = SelectObject(dc, GetStockObject(DC_PEN));
         SetDCBrushColor(dc, 0);
         SetDCPenColor(dc, if saved { 0 } else { color });

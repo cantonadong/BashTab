@@ -141,6 +141,13 @@ impl Terminal {
         pid == self.pid
     }
 
+    pub unsafe fn close(&self) {
+        let process = Process(OpenProcess(PROCESS_TERMINATE, 0, self.pid));
+        if !process.0.is_null() && self.alive() {
+            TerminateProcess(process.0, 0);
+        }
+    }
+
     pub unsafe fn release(&self) {
         if !self.alive() {
             return;
