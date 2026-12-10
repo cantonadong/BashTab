@@ -4,10 +4,9 @@ use std::{
     ffi::OsString,
     io,
     mem::zeroed,
-    os::windows::ffi::OsStringExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    process::Command,
-    ptr::null_mut,
+    ptr::{null, null_mut},
 };
 
 use windows_sys::Win32::{
@@ -229,17 +228,55 @@ pub fn directory_name(path: &Path) -> String {
         .into_owned()
 }
 
-pub fn launch(launcher: &Path, directory: &Path) -> io::Result<()> {
+pub unsafe fn launch(launcher: &Path, directory: &Path) -> io::Result<()> {
     if !directory.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("目录无法访问\n{}", directory.display()),
         ));
     }
-    Command::new(launcher)
-        .current_dir(directory)
-        .env_remove("NO_COLOR")
-        .spawn()?;
+    // git-bash.exe never shows a window of its own (it hands off to mintty), so
+    // Windows' default launch feedback would keep the "app starting" cursor up
+    // until its timeout. Start it with that feedback turned off.
+    let quote = u16::from(b'"');
+    let mut command_line = vec![quote];
+    command_line.extend(launcher.as_os_str().encode_wide());
+    command_line.extend([quote, 0]);
+    let directory: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
+    let mut environment = Vec::new();
+    for (key, value) in env::vars_os() {
+        if key.eq_ignore_ascii_case("NO_COLOR") {
+            continue;
+        }
+        environment.extend(key.encode_wide());
+        environment.push(u16::from(b'='));
+        environment.extend(value.encode_wide());
+        environment.push(0);
+    }
+    environment.push(0);
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_FORCEOFFFEEDBACK,
+        ..zeroed()
+    };
+    let mut process = PROCESS_INFORMATION { ..zeroed() };
+    let created = CreateProcessW(
+        null(),
+        command_line.as_mut_ptr(),
+        null(),
+        null(),
+        0,
+        CREATE_UNICODE_ENVIRONMENT,
+        environment.as_ptr().cast(),
+        directory.as_ptr(),
+        &startup,
+        &mut process,
+    );
+    if created == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
     Ok(())
 }
 

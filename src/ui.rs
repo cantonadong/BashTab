@@ -27,6 +27,7 @@ const HOST_CLASS: &str = "BashTab.Main";
 const NEW: usize = 101;
 const SAVE: usize = 102;
 const FAVORITES: usize = 103;
+const MANAGE: usize = 104;
 const TAB_HEIGHT: i32 = 24;
 const MIN_TAB_WIDTH: i32 = 112;
 pub(crate) const CHROME: COLORREF = 0x00f8f5f3;
@@ -34,9 +35,9 @@ pub(crate) const SURFACE: COLORREF = 0x00ffffff;
 const PANEL: COLORREF = 0x00f6f1ed;
 pub(crate) const BORDER: COLORREF = 0x00d4c8bf;
 pub(crate) const INK: COLORREF = 0x00473424;
-const MUTED: COLORREF = 0x00776253;
+pub(crate) const MUTED: COLORREF = 0x00776253;
 const HEADING: COLORREF = 0x00633c20;
-const SELECTED: COLORREF = 0x00f5e7dc;
+pub(crate) const SELECTED: COLORREF = 0x00f5e7dc;
 const SELECTED_BORDER: COLORREF = 0x00ca9c77;
 pub(crate) const FOCUS: COLORREF = 0x00b5723c;
 const CLOSE_HOT: COLORREF = 0x002828c6;
@@ -81,6 +82,7 @@ struct App {
     new_button: HWND,
     save_button: HWND,
     folder_button: HWND,
+    manage_button: HWND,
     entries: Vec<Tab>,
     active: Option<usize>,
     favorites: Vec<Favorite>,
@@ -311,6 +313,13 @@ impl App {
                 WS_TABSTOP | BS_OWNERDRAW as u32,
                 FAVORITES,
             ),
+            manage_button: control(
+                host,
+                "Button",
+                "管理收藏",
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                MANAGE,
+            ),
             entries: Vec::new(),
             active: None,
             favorites: Vec::new(),
@@ -377,6 +386,7 @@ impl App {
                 self.status,
                 self.save_button,
                 self.folder_button,
+                self.manage_button,
             ] {
                 SendMessageW(child, WM_SETFONT, font() as WPARAM, 1);
             }
@@ -392,7 +402,7 @@ impl App {
         let button_width = tab_height;
         let folder_x = button_width;
         let tab_x = folder_x + button_width;
-        let tab_limit = (width - tab_x - button_width).max(0);
+        let tab_limit = (width - tab_x - button_width * 2).max(0);
         let tab_width = self
             .entries
             .len()
@@ -417,6 +427,14 @@ impl App {
         InvalidateRect(self.new_button, null(), 1);
         MoveWindow(self.save_button, 0, 0, button_width, tab_height, 1);
         MoveWindow(self.folder_button, folder_x, 0, button_width, tab_height, 1);
+        MoveWindow(
+            self.manage_button,
+            (width - button_width).max(0),
+            0,
+            button_width,
+            tab_height,
+            1,
+        );
         let body_height = (height - tab_height).max(1);
         let body_width = width.max(1);
         MoveWindow(self.body, 0, tab_height, body_width, body_height, 1);
@@ -836,6 +854,15 @@ impl App {
         }
     }
 
+    /// Each move or delete in the dialog is saved immediately.
+    unsafe fn manage_favorites(&mut self) {
+        let entries = self.favorites.clone();
+        dialogs::manage_favorites(self.host, entries, &mut |entries| {
+            self.store_favorites(entries.to_vec())
+        });
+        self.focus_tab();
+    }
+
     unsafe fn favorites_menu(&mut self) {
         let menu = CreatePopupMenu();
         if self.favorites.is_empty() {
@@ -975,7 +1002,13 @@ pub(crate) unsafe fn pill(dc: HDC, bounds: &RECT, color: COLORREF, outline: COLO
     SelectObject(dc, old_brush);
 }
 
-unsafe fn draw_label(dc: HDC, label: &[u16], bounds: &mut RECT, color: COLORREF, align: u32) {
+pub(crate) unsafe fn draw_label(
+    dc: HDC,
+    label: &[u16],
+    bounds: &mut RECT,
+    color: COLORREF,
+    align: u32,
+) {
     let old_font = SelectObject(dc, font());
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, color);
@@ -1047,6 +1080,7 @@ pub(crate) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     let paths: &[&[(i32, i32)]] = match item.CtlID as usize {
         NEW => &[&[(4, 8), (12, 8)], &[(8, 4), (8, 12)]],
         FAVORITES => &[&[(1, 13), (1, 3), (6, 3), (8, 5), (15, 5), (15, 13), (1, 13)]],
+        MANAGE => &[&[(3, 4), (13, 4)], &[(3, 8), (13, 8)], &[(3, 12), (13, 12)]],
         _ => &[],
     };
     if !paths.is_empty() {
@@ -1054,7 +1088,25 @@ pub(crate) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         return;
     }
     let mut text = [0; 260];
-    GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32);
+    let len = GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32);
+    // Icon buttons elsewhere keep their caption as the accessible name.
+    let paths: &[&[(i32, i32)]] =
+        match String::from_utf16_lossy(&text[..len.max(0) as usize]).as_str() {
+            "上移" => &[&[(8, 13), (8, 3)], &[(4, 7), (8, 3), (12, 7)]],
+            "下移" => &[&[(8, 3), (8, 13)], &[(4, 9), (8, 13), (12, 9)]],
+            "删除" => &[
+                &[(3, 4), (14, 4)],
+                &[(6, 4), (6, 2), (10, 2), (10, 4)],
+                &[(4, 4), (5, 14), (11, 14), (12, 4)],
+                &[(7, 7), (7, 12)],
+                &[(9, 7), (9, 12)],
+            ],
+            _ => &[],
+        };
+    if !paths.is_empty() {
+        draw_icon(dc, &bounds, color, paths);
+        return;
+    }
     bounds.left += scale(5);
     bounds.right -= scale(5);
     draw_label(dc, &text, &mut bounds, color, DT_CENTER);
@@ -1658,6 +1710,7 @@ unsafe extern "system" fn window_proc(
                             NEW => app.new_tab(),
                             SAVE => app.save_tab(true),
                             FAVORITES => app.favorites_menu(),
+                            MANAGE => app.manage_favorites(),
                             _ => {}
                         }
                     }

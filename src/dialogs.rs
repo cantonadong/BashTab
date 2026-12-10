@@ -1,5 +1,6 @@
 use std::{
     ffi::OsString,
+    mem::zeroed,
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     ptr::{null, null_mut},
@@ -17,16 +18,20 @@ use windows_sys::Win32::{
         Ole::{OleInitialize, OleUninitialize},
     },
     UI::{
-        Controls::{DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODT_BUTTON},
+        Controls::{SetScrollInfo, DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODT_BUTTON},
         HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
-        Input::KeyboardAndMouse::{GetFocus, SetFocus},
+        Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus},
         Shell::*,
         WindowsAndMessaging::*,
     },
 };
 
-use crate::ui::{
-    control, draw_button, font, pill, scale, wide, BORDER, CHROME, FOCUS, INK, SURFACE,
+use crate::{
+    favorites::Favorite,
+    ui::{
+        control, draw_button, draw_label, fill, font, pill, scale, wide, BORDER, CHROME, FOCUS,
+        INK, MUTED, SURFACE,
+    },
 };
 
 pub unsafe fn directory(owner: HWND) -> Option<PathBuf> {
@@ -117,7 +122,8 @@ struct ShellItemMethods {
     display_name: unsafe extern "system" fn(*mut ShellItem, SIGDN, *mut PWSTR) -> HRESULT,
 }
 
-pub unsafe fn rename(owner: HWND, original: &str, title: &str) -> Option<String> {
+/// Runs an empty modal dialog; the procedure creates and lays out its own controls.
+unsafe fn modal(owner: HWND, procedure: DLGPROC, param: LPARAM) -> isize {
     #[repr(C, align(4))]
     struct Template {
         style: u32,
@@ -148,15 +154,23 @@ pub unsafe fn rename(owner: HWND, original: &str, title: &str) -> Option<String>
         class: 0,
         title: 0,
     };
+    DialogBoxIndirectParamW(
+        GetModuleHandleW(null()),
+        (&template as *const Template).cast(),
+        owner,
+        procedure,
+        param,
+    )
+}
+
+pub unsafe fn rename(owner: HWND, original: &str, title: &str) -> Option<String> {
     let mut data = Rename {
         title,
         text: original.to_owned(),
         chrome: CreateSolidBrush(CHROME),
         surface: CreateSolidBrush(SURFACE),
     };
-    let result = DialogBoxIndirectParamW(
-        GetModuleHandleW(null()),
-        (&template as *const Template).cast(),
+    let result = modal(
         owner,
         Some(rename_proc),
         (&mut data as *mut Rename) as LPARAM,
@@ -191,12 +205,12 @@ fn field_rect() -> RECT {
     }
 }
 
-unsafe fn place_dialog(dialog: HWND, owner: HWND) {
+unsafe fn place_dialog(dialog: HWND, owner: HWND, client_width: i32, client_height: i32) {
     let mut frame = RECT {
         left: 0,
         top: 0,
-        right: scale(DIALOG_WIDTH),
-        bottom: scale(DIALOG_HEIGHT),
+        right: scale(client_width),
+        bottom: scale(client_height),
     };
     AdjustWindowRectExForDpi(
         &mut frame,
@@ -236,7 +250,12 @@ unsafe extern "system" fn rename_proc(
             let data = &*(lparam as *const Rename);
             SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
             SetWindowTextW(dialog, wide(data.title).as_ptr());
-            place_dialog(dialog, GetWindow(dialog, GW_OWNER));
+            place_dialog(
+                dialog,
+                GetWindow(dialog, GW_OWNER),
+                DIALOG_WIDTH,
+                DIALOG_HEIGHT,
+            );
             let edit = control(
                 dialog,
                 "Edit",
@@ -357,5 +376,417 @@ unsafe extern "system" fn rename_proc(
             1
         }
         _ => 0,
+    }
+}
+
+/// Lists favorites one per line with 上移 / 下移 / 删除 buttons. Every change is
+/// handed to `save` straight away; a failed save leaves the list unchanged.
+/// Up to `VISIBLE_ROWS` rows are shown; the rest scroll.
+pub unsafe fn manage_favorites(
+    owner: HWND,
+    entries: Vec<Favorite>,
+    save: &mut dyn FnMut(&[Favorite]) -> bool,
+) {
+    let slots = entries.len().clamp(1, VISIBLE_ROWS);
+    let mut data = Manage {
+        entries,
+        save,
+        slots,
+        offset: 0,
+        scrollbar: null_mut(),
+        chrome: CreateSolidBrush(CHROME),
+    };
+    modal(
+        owner,
+        Some(manage_proc),
+        (&mut data as *mut Manage) as LPARAM,
+    );
+    DeleteObject(data.chrome);
+}
+
+struct Manage<'a> {
+    entries: Vec<Favorite>,
+    save: &'a mut dyn FnMut(&[Favorite]) -> bool,
+    /// Row slots created for the dialog; each holds three real buttons.
+    slots: usize,
+    /// Index of the favorite shown in the first slot.
+    offset: usize,
+    scrollbar: HWND,
+    chrome: HBRUSH,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Up,
+    Down,
+    Delete,
+}
+
+const ACTIONS: [(Action, &str); 3] = [
+    (Action::Up, "上移"),
+    (Action::Down, "下移"),
+    (Action::Delete, "删除"),
+];
+
+const VISIBLE_ROWS: usize = 10;
+const MANAGE_WIDTH: i32 = 600;
+const ROW_HEIGHT: i32 = 32;
+const NAME_WIDTH: i32 = 140;
+const ROW_BUTTON_WIDTH: i32 = 28;
+const ROW_BUTTON_HEIGHT: i32 = 22;
+const ROW_BUTTON_GAP: i32 = 6;
+const LIST_INSET: i32 = 3;
+const SCROLLBAR_WIDTH: i32 = 14;
+const ROW_BUTTON: i32 = 300;
+
+unsafe fn manage_data<'a>(dialog: HWND) -> &'a mut Manage<'a> {
+    &mut *(GetWindowLongPtrW(dialog, GWLP_USERDATA) as *mut Manage)
+}
+
+fn button_id(slot: usize, action: usize) -> i32 {
+    ROW_BUTTON + (slot * ACTIONS.len() + action) as i32
+}
+
+unsafe fn list_field(dialog: HWND) -> RECT {
+    let mut client = RECT::default();
+    GetClientRect(dialog, &mut client);
+    RECT {
+        left: client.left + scale(MARGIN),
+        top: client.top + scale(MARGIN),
+        right: client.right - scale(MARGIN),
+        bottom: client.bottom - scale(MARGIN),
+    }
+}
+
+/// The area rows occupy, inside the field and left of the scrollbar.
+unsafe fn rows_area(dialog: HWND) -> RECT {
+    let field = list_field(dialog);
+    let inset = scale(LIST_INSET);
+    let scrollbar = if manage_data(dialog).entries.len() > VISIBLE_ROWS
+        || !manage_data(dialog).scrollbar.is_null()
+    {
+        scale(SCROLLBAR_WIDTH)
+    } else {
+        0
+    };
+    RECT {
+        left: field.left + inset,
+        top: field.top + inset,
+        right: field.right - inset - scrollbar,
+        bottom: field.bottom - inset,
+    }
+}
+
+unsafe fn slot_rect(dialog: HWND, slot: usize) -> RECT {
+    let area = rows_area(dialog);
+    let top = area.top + slot as i32 * scale(ROW_HEIGHT);
+    RECT {
+        top,
+        bottom: top + scale(ROW_HEIGHT),
+        ..area
+    }
+}
+
+fn action_rects(row: &RECT) -> [RECT; 3] {
+    let (width, height, gap) = (
+        scale(ROW_BUTTON_WIDTH),
+        scale(ROW_BUTTON_HEIGHT),
+        scale(ROW_BUTTON_GAP),
+    );
+    let top = (row.top + row.bottom - height) / 2;
+    let right = row.right - scale(6);
+    let mut rects = [RECT::default(); 3];
+    for (index, bounds) in rects.iter_mut().enumerate() {
+        let right = right - (2 - index as i32) * (width + gap);
+        *bounds = RECT {
+            left: right - width,
+            top,
+            right,
+            bottom: top + height,
+        };
+    }
+    rects
+}
+
+fn action_enabled(action: Action, index: usize, count: usize) -> bool {
+    match action {
+        Action::Up => index > 0,
+        Action::Down => index + 1 < count,
+        Action::Delete => true,
+    }
+}
+
+/// Re-binds the row slots to the favorites at the current scroll offset.
+unsafe fn refresh(dialog: HWND) {
+    let data = manage_data(dialog);
+    let count = data.entries.len();
+    data.offset = data.offset.min(count.saturating_sub(data.slots));
+    for slot in 0..data.slots {
+        let index = data.offset + slot;
+        for (action_index, (action, _)) in ACTIONS.iter().enumerate() {
+            let button = GetDlgItem(dialog, button_id(slot, action_index));
+            if index < count {
+                EnableWindow(button, action_enabled(*action, index, count).into());
+                ShowWindow(button, SW_SHOWNA);
+                InvalidateRect(button, null(), 0);
+            } else {
+                ShowWindow(button, SW_HIDE);
+            }
+        }
+    }
+    if !data.scrollbar.is_null() {
+        let info = SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+            nMin: 0,
+            nMax: count.saturating_sub(1) as i32,
+            nPage: data.slots as u32,
+            nPos: data.offset as i32,
+            nTrackPos: 0,
+        };
+        SetScrollInfo(data.scrollbar, SB_CTL, &info, 1);
+    }
+    InvalidateRect(dialog, &list_field(dialog), 0);
+}
+
+unsafe fn scroll_to(dialog: HWND, offset: isize) {
+    let data = manage_data(dialog);
+    let max = data.entries.len().saturating_sub(data.slots) as isize;
+    let offset = offset.clamp(0, max) as usize;
+    if offset != data.offset {
+        data.offset = offset;
+        refresh(dialog);
+    }
+}
+
+/// Moves keyboard focus to the given action button of the favorite at `index`,
+/// scrolling it into view, or to the nearest usable button.
+unsafe fn focus_action(dialog: HWND, index: usize, action_index: usize) {
+    let data = manage_data(dialog);
+    let count = data.entries.len();
+    if count == 0 {
+        return;
+    }
+    let index = index.min(count - 1);
+    if index < data.offset {
+        data.offset = index;
+    } else if index >= data.offset + data.slots {
+        data.offset = index + 1 - data.slots;
+    }
+    refresh(dialog);
+    let slot = index - data.offset;
+    let preferred = [action_index, 2, 0, 1];
+    for candidate in preferred {
+        let button = GetDlgItem(dialog, button_id(slot, candidate));
+        if IsWindowEnabled(button) != 0 {
+            SendMessageW(dialog, WM_NEXTDLGCTL, button as WPARAM, 1);
+            return;
+        }
+    }
+}
+
+unsafe fn perform(dialog: HWND, index: usize, action_index: usize) {
+    let data = manage_data(dialog);
+    let count = data.entries.len();
+    let action = ACTIONS[action_index].0;
+    if index >= count || !action_enabled(action, index, count) {
+        return;
+    }
+    let mut entries = data.entries.clone();
+    let follow = match action {
+        Action::Up => {
+            entries.swap(index, index - 1);
+            index - 1
+        }
+        Action::Down => {
+            entries.swap(index, index + 1);
+            index + 1
+        }
+        Action::Delete => {
+            entries.remove(index);
+            index
+        }
+    };
+    if !(data.save)(&entries) {
+        return;
+    }
+    data.entries = entries;
+    if data.entries.is_empty() {
+        refresh(dialog);
+        InvalidateRect(dialog, null(), 1);
+    } else {
+        focus_action(dialog, follow, action_index);
+    }
+}
+
+unsafe extern "system" fn manage_proc(
+    dialog: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> isize {
+    match message {
+        WM_INITDIALOG => {
+            SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
+            SetWindowTextW(dialog, wide("管理收藏").as_ptr());
+            let data = manage_data(dialog);
+            place_dialog(
+                dialog,
+                GetWindow(dialog, GW_OWNER),
+                MANAGE_WIDTH,
+                MARGIN * 2 + LIST_INSET * 2 + data.slots as i32 * ROW_HEIGHT,
+            );
+            if data.entries.len() > VISIBLE_ROWS {
+                let field = list_field(dialog);
+                let inset = scale(LIST_INSET);
+                data.scrollbar = control(dialog, "ScrollBar", "", SBS_VERT as u32, 0);
+                MoveWindow(
+                    data.scrollbar,
+                    field.right - inset - scale(SCROLLBAR_WIDTH),
+                    field.top + inset,
+                    scale(SCROLLBAR_WIDTH),
+                    field.bottom - field.top - inset * 2,
+                    0,
+                );
+            }
+            for slot in 0..data.slots {
+                let rects = action_rects(&slot_rect(dialog, slot));
+                for (action_index, (_, label)) in ACTIONS.iter().enumerate() {
+                    let button = control(
+                        dialog,
+                        "Button",
+                        label,
+                        WS_TABSTOP | BS_OWNERDRAW as u32,
+                        button_id(slot, action_index) as usize,
+                    );
+                    SendMessageW(button, WM_SETFONT, font() as WPARAM, 0);
+                    let bounds = rects[action_index];
+                    MoveWindow(
+                        button,
+                        bounds.left,
+                        bounds.top,
+                        bounds.right - bounds.left,
+                        bounds.bottom - bounds.top,
+                        0,
+                    );
+                }
+            }
+            refresh(dialog);
+            if !data.entries.is_empty() {
+                focus_action(dialog, 0, 1);
+            }
+            0
+        }
+        WM_CTLCOLORDLG => manage_data(dialog).chrome as isize,
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(dialog, &mut paint);
+            paint_rows(dialog, dc);
+            EndPaint(dialog, &paint);
+            1
+        }
+        WM_DRAWITEM => {
+            let item = &*(lparam as *const DRAWITEMSTRUCT);
+            if item.CtlType == ODT_BUTTON {
+                draw_button(item);
+                return 1;
+            }
+            0
+        }
+        WM_VSCROLL => {
+            let data = manage_data(dialog);
+            let offset = data.offset as isize;
+            let page = data.slots as isize;
+            let target = match (wparam & 0xffff) as i32 {
+                SB_LINEUP => offset - 1,
+                SB_LINEDOWN => offset + 1,
+                SB_PAGEUP => offset - page,
+                SB_PAGEDOWN => offset + page,
+                SB_TOP => 0,
+                SB_BOTTOM => isize::MAX,
+                SB_THUMBTRACK | SB_THUMBPOSITION => {
+                    let mut info = SCROLLINFO {
+                        cbSize: size_of::<SCROLLINFO>() as u32,
+                        fMask: SIF_TRACKPOS,
+                        ..zeroed()
+                    };
+                    GetScrollInfo(data.scrollbar, SB_CTL, &mut info);
+                    info.nTrackPos as isize
+                }
+                _ => offset,
+            };
+            scroll_to(dialog, target);
+            1
+        }
+        WM_MOUSEWHEEL => {
+            let delta = (wparam >> 16) as u16 as i16 as isize;
+            let offset = manage_data(dialog).offset as isize;
+            scroll_to(dialog, offset - delta * 3 / WHEEL_DELTA as isize);
+            1
+        }
+        WM_COMMAND => {
+            let id = wparam as u16 as i32;
+            let code = (wparam >> 16) as u32;
+            if id == IDCANCEL {
+                EndDialog(dialog, IDCANCEL as isize);
+                return 1;
+            }
+            let data = manage_data(dialog);
+            let last = button_id(data.slots, 0);
+            if code == BN_CLICKED && (ROW_BUTTON..last).contains(&id) {
+                let position = (id - ROW_BUTTON) as usize;
+                let (slot, action_index) = (position / ACTIONS.len(), position % ACTIONS.len());
+                perform(dialog, data.offset + slot, action_index);
+                return 1;
+            }
+            0
+        }
+        WM_CLOSE => {
+            EndDialog(dialog, IDCANCEL as isize);
+            1
+        }
+        _ => 0,
+    }
+}
+
+unsafe fn paint_rows(dialog: HWND, dc: HDC) {
+    let mut field = list_field(dialog);
+    pill(dc, &field, SURFACE, BORDER);
+    let data = manage_data(dialog);
+    let count = data.entries.len();
+    if count == 0 {
+        draw_label(dc, &wide("暂无收藏"), &mut field, MUTED, DT_CENTER);
+        return;
+    }
+    for slot in 0..data.slots {
+        let index = data.offset + slot;
+        let bounds = slot_rect(dialog, slot);
+        fill(dc, &bounds, SURFACE);
+        let Some(entry) = data.entries.get(index) else {
+            continue;
+        };
+        if slot + 1 < data.slots && index + 1 < count {
+            let line = RECT {
+                left: bounds.left + scale(6),
+                top: bounds.bottom - 1,
+                right: bounds.right - scale(6),
+                bottom: bounds.bottom,
+            };
+            fill(dc, &line, CHROME);
+        }
+        let buttons = action_rects(&bounds);
+        let mut name = RECT {
+            left: bounds.left + scale(10),
+            right: bounds.left + scale(10 + NAME_WIDTH),
+            ..bounds
+        };
+        draw_label(dc, &wide(&entry.name), &mut name, INK, DT_LEFT);
+        let mut path = RECT {
+            left: name.right + scale(12),
+            right: buttons[0].left - scale(12),
+            ..bounds
+        };
+        let directory = entry.directory.to_string_lossy();
+        draw_label(dc, &wide(&directory), &mut path, MUTED, DT_LEFT);
     }
 }
