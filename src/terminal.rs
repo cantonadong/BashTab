@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     ffi::OsString,
     io,
@@ -38,9 +38,6 @@ pub struct Terminal {
     pub name: String,
     pub directory: Option<PathBuf>,
     pub launcher: PathBuf,
-    style: isize,
-    ex_style: isize,
-    placement: WINDOWPLACEMENT,
 }
 
 struct Process(HANDLE);
@@ -93,13 +90,6 @@ impl Terminal {
             .as_deref()
             .map(directory_name)
             .unwrap_or_else(|| title(window));
-        let mut placement = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..zeroed()
-        };
-        if GetWindowPlacement(window, &mut placement) == 0 {
-            return None;
-        }
         let style = GetWindowLongPtrW(window, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(window, GWL_EXSTYLE);
         let frame = WS_POPUP
@@ -128,9 +118,6 @@ impl Terminal {
             name,
             directory,
             launcher,
-            style,
-            ex_style,
-            placement,
         })
     }
 
@@ -146,32 +133,9 @@ impl Terminal {
             TerminateProcess(process.0, 0);
         }
     }
-
-    pub unsafe fn release(&self) {
-        if !self.alive() {
-            return;
-        }
-        SetParent(self.window, null_mut());
-        SetWindowLongPtrW(self.window, GWL_STYLE, self.style);
-        SetWindowLongPtrW(self.window, GWL_EXSTYLE, self.ex_style);
-        SetWindowPos(
-            self.window,
-            null_mut(),
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        let mut placement = self.placement;
-        if placement.showCmd == SW_SHOW as u32 || placement.showCmd == SW_SHOWNORMAL as u32 {
-            placement.showCmd = SW_SHOWNOACTIVATE as u32;
-        }
-        SetWindowPlacement(self.window, &placement);
-    }
 }
 
-pub unsafe fn shells_with_commands() -> Option<(HashSet<u32>, HashSet<u32>)> {
+pub unsafe fn shells_with_commands() -> Option<HashMap<u32, bool>> {
     let handle = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if handle == INVALID_HANDLE_VALUE {
         return None;
@@ -196,13 +160,14 @@ pub unsafe fn shells_with_commands() -> Option<(HashSet<u32>, HashSet<u32>)> {
             break;
         }
     }
-    let terminals = shells.iter().map(|&(terminal, _)| terminal).collect();
+    let mut terminals = HashMap::with_capacity(shells.len());
     // shortcut: child processes approximate command execution, use shell integration if builtins or interactive programs must be tracked.
-    let busy = shells
-        .into_iter()
-        .filter_map(|(terminal, shell)| parents.contains(&shell).then_some(terminal))
-        .collect();
-    Some((terminals, busy))
+    for &(terminal, shell) in &shells {
+        *terminals.entry(terminal).or_insert(false) |= parents.contains(&shell);
+    }
+    debug_assert!(shells.iter().all(|(terminal, shell)| terminals.contains_key(terminal)
+        && (!parents.contains(shell) || terminals[terminal])));
+    Some(terminals)
 }
 
 pub unsafe fn is_mintty_window(window: HWND) -> bool {

@@ -1,6 +1,6 @@
 [package]
 name = "bashtab"
-version = "1.2.0"
+version = "1.2.2"
 edition = "2021"
 
 [dependencies]
@@ -26,6 +26,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [profile.release]
+opt-level = "s"
 lto = true
 strip = true
 panic = "abort"

@@ -221,7 +221,6 @@ pub fn run() -> io::Result<()> {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
             keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_event), module, 0);
-            SetTimer(host, COMMAND_TIMER, 500, None);
             if windows.is_null() {
                 SetTimer(host, FALLBACK_TIMER, 1500, None);
             }
@@ -256,7 +255,7 @@ pub fn run() -> io::Result<()> {
         }
         APP.with(|slot| {
             if let Some(app) = slot.take() {
-                app.release_all();
+                app.close_all();
             }
         });
         let current_font = UI_FONT.replace(null_mut());
@@ -567,7 +566,7 @@ impl App {
         if self.preview || self.entries.is_empty() {
             return;
         }
-        let Some((shells, busy)) = terminal::shells_with_commands() else {
+        let Some(shells) = terminal::shells_with_commands() else {
             return;
         };
         let mut changed = false;
@@ -575,10 +574,9 @@ impl App {
             let Some(terminal) = tab.terminal.as_ref() else {
                 continue;
             };
-            if !shells.contains(&terminal.pid) {
+            let Some(&running) = shells.get(&terminal.pid) else {
                 continue;
-            }
-            let running = busy.contains(&terminal.pid);
+            };
             if tab.busy && !running && self.active != Some(index) && !tab.needs_attention {
                 tab.needs_attention = true;
                 changed = true;
@@ -616,6 +614,9 @@ impl App {
             let index = self.entries.len() - 1;
             self.active = Some(index);
             self.write_tab(index, TCM_INSERTITEMW);
+            if self.entries.len() == 2 {
+                SetTimer(self.host, COMMAND_TIMER, 500, None);
+            }
             self.waiting_since = None;
             KillTimer(self.host, LAUNCH_TIMER);
             self.layout();
@@ -644,6 +645,9 @@ impl App {
 
     unsafe fn remove(&mut self, index: usize) {
         self.entries.remove(index);
+        if self.entries.len() == 1 {
+            KillTimer(self.host, COMMAND_TIMER);
+        }
         SendMessageW(self.tabs, TCM_DELETEITEM, index, 0);
         PostMessageW(self.host, LAYOUT, 0, 0);
         self.active = match self.active {
@@ -668,9 +672,9 @@ impl App {
         }
     }
 
-    unsafe fn release_all(&self) {
+    unsafe fn close_all(&self) {
         for terminal in self.entries.iter().filter_map(|tab| tab.terminal.as_ref()) {
-            terminal.release();
+            terminal.close();
         }
     }
 
@@ -1701,7 +1705,7 @@ unsafe extern "system" fn window_proc(
                     WM_SIZE if wparam != SIZE_MINIMIZED as usize => app.layout(),
                     LAYOUT => app.layout(),
                     WM_CLOSE => {
-                        app.release_all();
+                        app.close_all();
                         app.entries.clear();
                         DestroyWindow(hwnd);
                     }
