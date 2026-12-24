@@ -16,10 +16,10 @@ use windows_sys::Win32::{
         Registry::*,
         Threading::*,
     },
-    UI::WindowsAndMessaging::*,
+    UI::{Accessibility::*, WindowsAndMessaging::*},
 };
 
-use crate::ui::wide;
+use crate::ui::{wide, window_event};
 
 #[link(name = "ntdll.dll", kind = "raw-dylib")]
 extern "system" {
@@ -38,6 +38,20 @@ pub struct Terminal {
     pub name: String,
     pub directory: Option<PathBuf>,
     pub launcher: PathBuf,
+    _closed: EventHook,
+}
+
+/// Reports windows destroyed by one terminal process.
+struct EventHook(HWINEVENTHOOK);
+
+impl Drop for EventHook {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                UnhookWinEvent(self.0);
+            }
+        }
+    }
 }
 
 struct Process(HANDLE);
@@ -118,6 +132,15 @@ impl Terminal {
             name,
             directory,
             launcher,
+            _closed: EventHook(SetWinEventHook(
+                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_DESTROY,
+                null_mut(),
+                Some(window_event),
+                pid,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )),
         })
     }
 

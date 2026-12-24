@@ -63,6 +63,8 @@ thread_local! {
     static CLOSE_HOVER: Cell<Option<usize>> = const { Cell::new(None) };
     static CLOSE_PRESSED: Cell<Option<usize>> = const { Cell::new(None) };
     static D_HELD: Cell<bool> = const { Cell::new(false) };
+    static KEYBOARD: Cell<HHOOK> = const { Cell::new(null_mut()) };
+    static PREVIEW: Cell<bool> = const { Cell::new(false) };
     static UI_FONT: Cell<HFONT> = const { Cell::new(null_mut()) };
     static DPI: Cell<u32> = const { Cell::new(96) };
 }
@@ -89,6 +91,7 @@ struct App {
     favorites_file: Option<PathBuf>,
     launcher: Option<PathBuf>,
     waiting_since: Option<Instant>,
+    polling: bool,
     preview: bool,
 }
 
@@ -111,6 +114,7 @@ pub fn run() -> io::Result<()> {
     let preview = std::env::args()
         .nth(1)
         .filter(|arg| arg.starts_with("--preview"));
+    PREVIEW.set(preview.is_some());
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         DPI.set(GetDpiForSystem().max(96));
@@ -209,10 +213,10 @@ pub fn run() -> io::Result<()> {
         app.layout();
         APP.with(|slot| slot.replace(Some(app)));
 
-        let (mut windows, mut keyboard) = (null_mut(), null_mut());
+        let mut windows = null_mut();
         if preview.is_none() {
             windows = SetWinEventHook(
-                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_SHOW,
                 EVENT_OBJECT_SHOW,
                 null_mut(),
                 Some(window_event),
@@ -220,7 +224,6 @@ pub fn run() -> io::Result<()> {
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
-            keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_event), module, 0);
             if windows.is_null() {
                 SetTimer(host, FALLBACK_TIMER, 1500, None);
             }
@@ -250,9 +253,7 @@ pub fn run() -> io::Result<()> {
         if !windows.is_null() {
             UnhookWinEvent(windows);
         }
-        if !keyboard.is_null() {
-            UnhookWindowsHookEx(keyboard);
-        }
+        watch_keyboard(false);
         APP.with(|slot| {
             if let Some(app) = slot.take() {
                 app.close_all();
@@ -325,6 +326,7 @@ impl App {
             favorites_file: None,
             launcher: None,
             waiting_since: None,
+            polling: false,
             preview,
         }
     }
@@ -559,7 +561,24 @@ impl App {
         }
         self.refresh_commands();
         self.active = Some(index);
+        self.update_polling();
         self.reveal(0);
+    }
+
+    /// Only a command left running in a background tab can still need a marker.
+    /// Every tab switch takes its own snapshot, so nothing else needs polling.
+    unsafe fn update_polling(&mut self) {
+        let needed = self.entries.iter().enumerate().any(|(index, tab)| {
+            tab.busy && !tab.needs_attention && self.active != Some(index)
+        });
+        if needed != self.polling {
+            self.polling = needed;
+            if needed {
+                SetTimer(self.host, COMMAND_TIMER, 500, None);
+            } else {
+                KillTimer(self.host, COMMAND_TIMER);
+            }
+        }
     }
 
     unsafe fn refresh_commands(&mut self) {
@@ -583,6 +602,7 @@ impl App {
             }
             tab.busy = running;
         }
+        self.update_polling();
         if changed {
             for index in 0..self.entries.len() {
                 if self.entries[index].needs_attention {
@@ -614,9 +634,7 @@ impl App {
             let index = self.entries.len() - 1;
             self.active = Some(index);
             self.write_tab(index, TCM_INSERTITEMW);
-            if self.entries.len() == 2 {
-                SetTimer(self.host, COMMAND_TIMER, 500, None);
-            }
+            self.update_polling();
             self.waiting_since = None;
             KillTimer(self.host, LAUNCH_TIMER);
             self.layout();
@@ -645,9 +663,6 @@ impl App {
 
     unsafe fn remove(&mut self, index: usize) {
         self.entries.remove(index);
-        if self.entries.len() == 1 {
-            KillTimer(self.host, COMMAND_TIMER);
-        }
         SendMessageW(self.tabs, TCM_DELETEITEM, index, 0);
         PostMessageW(self.host, LAYOUT, 0, 0);
         self.active = match self.active {
@@ -656,6 +671,7 @@ impl App {
             Some(active) if active == index => Some(active.min(self.entries.len() - 1)),
             active => active,
         };
+        self.update_polling();
         self.reveal(0);
         self.focus_tab();
     }
@@ -1379,7 +1395,25 @@ unsafe extern "system" fn collect_terminals(
     1
 }
 
-unsafe extern "system" fn window_event(
+/// The hook sees every key typed in Windows, so keep it only while BashTab is active.
+unsafe fn watch_keyboard(active: bool) {
+    if active && KEYBOARD.get().is_null() && !PREVIEW.get() {
+        KEYBOARD.set(SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(key_event),
+            GetModuleHandleW(null()),
+            0,
+        ));
+    } else if !active {
+        let hook = KEYBOARD.replace(null_mut());
+        if !hook.is_null() {
+            UnhookWindowsHookEx(hook);
+        }
+        D_HELD.set(false);
+    }
+}
+
+pub(crate) unsafe extern "system" fn window_event(
     _: HWINEVENTHOOK,
     event: u32,
     window: HWND,
@@ -1686,8 +1720,12 @@ unsafe extern "system" fn window_proc(
             PostQuitMessage(0);
             return 0;
         }
-        WM_ACTIVATE if wparam as u16 != WA_INACTIVE as u16 => {
-            PostMessageW(hwnd, FOCUS_TAB, 0, 0);
+        WM_ACTIVATE => {
+            let active = wparam as u16 != WA_INACTIVE as u16;
+            watch_keyboard(active);
+            if active {
+                PostMessageW(hwnd, FOCUS_TAB, 0, 0);
+            }
         }
         WM_SIZE | WM_CLOSE | WM_COMMAND | WM_NOTIFY | WM_TIMER | WINDOW_CHANGED | CLOSE_TAB
         | MOVE_TAB | TAB_MENU | SAVE_TAB | FOCUS_TAB | LAYOUT => {
